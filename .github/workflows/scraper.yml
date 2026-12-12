@@ -24,7 +24,7 @@ permissions:
 
 # Uzun süren taramalar üst üste binmesin
 concurrency:
-  group: analist-tavsiyeleri
+  group: analist-tavsiyeleri-v2
   cancel-in-progress: false
 
 jobs:
