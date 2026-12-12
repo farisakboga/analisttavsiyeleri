@@ -1,7 +1,7 @@
 """hedeffiyat.com.tr/radar tablosunu analist_tavsiyeleri.json biçimine çevirir.
 Kullanım: python hedeffiyat_cek.py   (Windows'ta Edge, GitHub Actions'ta Chromium)"""
 import json, os, re, shutil, sys
-from datetime import date
+from datetime import date, timedelta
 from playwright.sync_api import sync_playwright
 
 URL = "https://hedeffiyat.com.tr/radar"
@@ -76,8 +76,24 @@ def donustur(satirlar):
             "Hedef Fiyat": tr(hedef), "Son Fiyat": tr(son),
             "Potansiyel Getiri": "" if getiri is None else "% " + tr(getiri),
             "Model Portföy": "", "Ek": "",
+            "Önceki Hedef": tr(sayi(h[6])),
+            "Önceki Tarih": d.isoformat() if (d := tarih(h[7])) else "",
         })
     return sonuc
+
+
+def birlestir(eski, yeni, bugun=None):
+    """Eskileri korur, yenileri ekler; 1 yıldan eski kayıtları atar."""
+    sinir = (bugun or date.today()) - timedelta(days=365)
+    tum = {}
+    for r in eski + yeni:  # aynı hisse + kurum + tarih: yeni çekilen geçerli
+        t = tarih(r.get("Güncellenme Tarihi"))
+        if t and t >= sinir:
+            tum[(r["Şirket Kodu"], r["Kurum"], t)] = r
+    sirali = [tum[k] for k in sorted(tum, key=lambda k: k[2], reverse=True)]
+    for n, r in enumerate(sirali, 1):
+        r["#"] = str(n)
+    return sirali
 
 
 def cek():
@@ -128,9 +144,14 @@ if __name__ == "__main__":
     kayitlar = donustur(satirlar)
     if not kayitlar:
         sys.exit("Satır bulunamadı. JSON değiştirilmedi. hedef_debug klasörünü gönderin.")
+    eski = []
     if os.path.exists(CIKTI):
+        with open(CIKTI, encoding="utf-8") as f:
+            eski = json.load(f)  # dosya bozuksa burada durur, üzerine yazılmaz
         shutil.copy(CIKTI, "yedek.json")
+    cekilen = len(kayitlar)
+    kayitlar = birlestir(eski, kayitlar)
     with open(CIKTI, "w", encoding="utf-8") as f:
         json.dump(kayitlar, f, ensure_ascii=False, indent=2)
-    print(f"{len(kayitlar)} kayıt yazıldı. İlk kayıt: {kayitlar[0]}")
+    print(f"{cekilen} çekildi, önceki {len(eski)}, toplam {len(kayitlar)} kayıt yazıldı. İlk kayıt: {kayitlar[0]}")
     print("Ham satır örneği:", satirlar[0])
