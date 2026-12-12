@@ -1,171 +1,286 @@
 import os
+import re
 import json
+import time
+import statistics
+from datetime import datetime, timedelta
+
 from playwright.sync_api import sync_playwright
-import pandas as pd
 
-HEDEF_URL = "https://fintables.com/analist-tavsiyeleri"
+URL = "https://ekofin.net/sirket/detay/{t}/firma-tahminleri"
+CIKTI = "analist_hedefler.json"
+FON_JSON = "fonlar_portfoy_gecmisi.json"
 
-def veriyi_cek(page):
-    print(f"\nAdresine gidiliyor: {HEDEF_URL}")
+# Ortam değişkenleri
+HISSELER_ENV = os.getenv("ANALIST_HISSELER", "")      # örn. "THYAO,ASELS,TTRAK" (boşsa fon JSON'undan alınır)
+LIMIT = int(os.getenv("ANALIST_LIMIT", "0"))           # test için ilk N hisse (0 = hepsi)
+BEKLEME = float(os.getenv("ANALIST_BEKLEME", "1.5"))   # hisseler arası saniye
+DEBUG = os.getenv("ANALIST_DEBUG", "0") == "1"
+ONEMLI_GUN = 90                                        # özet için son N gün
 
-    # GitHub Actions'da bot tespitini zorlaştırmak için gerçekçi headers
-    page.set_extra_http_headers({
-        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    })
+AYLAR = {"ocak": 1, "şubat": 2, "mart": 3, "nisan": 4, "mayıs": 5, "haziran": 6,
+         "temmuz": 7, "ağustos": 8, "eylül": 9, "ekim": 10, "kasım": 11, "aralık": 12}
+TICKER_RE = re.compile(r"^[A-Z0-9]{3,6}$")
 
-    page.goto(HEDEF_URL, wait_until="domcontentloaded", timeout=60000)
 
-    # networkidle yerine sabit bekleme + selector — CI'da daha güvenilir
-    print("Sayfa JS render bekleniyor (5 sn)...")
-    page.wait_for_timeout(5000)
-
-    # Tablo gelmezse HTML'i artifact olarak kaydet ve hata ver
+# ═══════════ AYRIŞTIRMA YARDIMCILARI ═══════════
+def sayi(metin):
+    """'1.234,50 TL' / '%67,49' / '-%7,02' -> float"""
+    if metin is None:
+        return None
+    s = str(metin).strip()
+    if not s or s in ("-", "—"):
+        return None
+    neg = s.startswith("-") or "-%" in s
+    s = re.sub(r"[^\d,\.]", "", s)
+    if not s:
+        return None
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
     try:
-        page.wait_for_selector("tbody tr", timeout=30000)
-    except Exception:
-        html_icerik = page.content()
-        with open("debug_sayfa.html", "w", encoding="utf-8") as f:
-            f.write(html_icerik)
-        print("HATA: 'tbody tr' bulunamadı. Sayfa içeriği 'debug_sayfa.html' olarak kaydedildi.")
-        print(f"Sayfa başlığı: {page.title()}")
-        print("HTML önizleme (ilk 2000 karakter):")
-        print(html_icerik[:2000])
-        return pd.DataFrame()
+        v = float(s)
+    except ValueError:
+        return None
+    return -v if neg else v
 
-    tum_satirlar = {}
-    headers = []
 
-    print("Verileri kaydırılarak toplanıyor...")
-    son_satir_sayisi = 0
-    durma_sayaci = 0
+def tarih_iso(metin):
+    """'11 Aralık 2026' -> '2026-12-11'"""
+    m = re.search(r"(\d{1,2})\s+([A-Za-zÇĞİÖŞÜçğıöşü]+)\s+(\d{4})", metin or "")
+    if m:
+        ay = AYLAR.get(m.group(2).lower().replace("İ", "i").replace("I", "ı"))
+        if ay:
+            return f"{m.group(3)}-{ay:02d}-{int(m.group(1)):02d}"
+    m = re.search(r"(\d{1,2})[./](\d{1,2})[./](\d{4})", metin or "")
+    if m:
+        return f"{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
+    return None
 
-    for adim in range(300):
-        js_veri = page.evaluate("""
-            () => {
-                const result = { headers: [], rows: [] };
-                const ths = document.querySelectorAll('thead th');
-                result.headers = Array.from(ths).map(th => th.innerText.trim().replace(/\\s+/g, ' '));
-                const rows = document.querySelectorAll('tbody tr');
-                rows.forEach(row => {
-                    const cols = row.querySelectorAll('td');
-                    if (cols.length > 0) {
-                        result.rows.push(Array.from(cols).map(td => td.innerText.trim().replace(/\\s+/g, ' ')));
-                    }
-                });
-                return result;
-            }
-        """)
 
-        if not headers and js_veri['headers']:
-            headers = js_veri['headers']
+def tavsiye_sinifi(metin):
+    t = (metin or "").lower()
+    if re.search(r"tut|nötr|notr|paralel|değerlendirme|bekle|piyasa", t):
+        return "TUT"
+    if re.search(r"sat|altı|alti|azalt", t):
+        return "SAT"
+    if re.search(r"al|üst|ust|artır|artir", t):
+        return "AL"
+    return "DIGER"
 
-        for row_data in js_veri['rows']:
-            if row_data and row_data[0] != "":
-                anahtar = tuple(row_data)
-                if anahtar not in tum_satirlar:
-                    tum_satirlar[anahtar] = row_data
 
-        # Hem window hem de içerideki scrollable div'leri kaydır
-        page.evaluate("window.scrollBy(0, 600)")
+def basliktan_anahtar(baslik):
+    b = baslik.lower()
+    if "kurum" in b:
+        return "kurum"
+    if "tarihsel" in b:
+        return "tarihsel_fiyat"
+    if "hedef" in b:
+        return "hedef_fiyat"
+    if "getiri" in b or "pot" in b:
+        return "getiri_pot"
+    if "tavsiye" in b or "öneri" in b:
+        return "tavsiye"
+    if "tarih" in b:
+        return "tarih"
+    return None
+
+
+def satiri_coz(basliklar, hucreler):
+    ham = {}
+    for b, h in zip(basliklar, hucreler):
+        k = basliktan_anahtar(b)
+        if k and k not in ham:
+            ham[k] = h
+    if not ham.get("kurum"):
+        return None
+    return {
+        "kurum": ham["kurum"],
+        "tarih": tarih_iso(ham.get("tarih", "")),
+        "hedef_fiyat": sayi(ham.get("hedef_fiyat")),
+        "tarihsel_fiyat": sayi(ham.get("tarihsel_fiyat")),
+        "getiri_pot": sayi(ham.get("getiri_pot")),
+        "tavsiye": ham.get("tavsiye"),
+        "sinif": tavsiye_sinifi(ham.get("tavsiye")),
+    }
+
+
+def ozet_hesapla(kayitlar):
+    """Son ONEMLI_GUN içindeki, kurum başına en güncel tahminden özet üretir."""
+    sinir = (datetime.now() - timedelta(days=ONEMLI_GUN)).strftime("%Y-%m-%d")
+    son = {}
+    for k in kayitlar:
+        if not k["tarih"] or k["tarih"] < sinir or k["hedef_fiyat"] is None:
+            continue
+        if k["kurum"] not in son or k["tarih"] > son[k["kurum"]]["tarih"]:
+            son[k["kurum"]] = k
+    secili = list(son.values())
+    if not secili:
+        return {"kurum_sayisi": 0}
+    hedefler = [k["hedef_fiyat"] for k in secili]
+    sayac = {"AL": 0, "TUT": 0, "SAT": 0, "DIGER": 0}
+    for k in secili:
+        sayac[k["sinif"]] += 1
+    return {
+        "kurum_sayisi": len(secili),
+        "ort_hedef": round(statistics.mean(hedefler), 2),
+        "medyan_hedef": round(statistics.median(hedefler), 2),
+        "min_hedef": min(hedefler),
+        "max_hedef": max(hedefler),
+        "al": sayac["AL"], "tut": sayac["TUT"], "sat": sayac["SAT"], "diger": sayac["DIGER"],
+        "son_tarih": max(k["tarih"] for k in secili),
+    }
+
+
+# ═══════════ SAYFA OKUMA ═══════════
+TABLO_JS = """
+() => {
+  const sonuc = [];
+  document.querySelectorAll('table').forEach(t => {
+    const basliklar = Array.from(t.querySelectorAll('thead th, tr th')).map(h => h.innerText.trim().replace(/\\s+/g,' '));
+    const satirlar = Array.from(t.querySelectorAll('tbody tr')).map(tr =>
+      Array.from(tr.querySelectorAll('td')).map(td => td.innerText.trim().replace(/\\s+/g,' ')));
+    sonuc.push({basliklar, satirlar});
+  });
+  return sonuc;
+}
+"""
+
+
+def sayfa_boyutunu_buyut(page):
+    try:
         page.evaluate("""
-            const divs = document.querySelectorAll('div');
-            divs.forEach(div => {
-                if (div.scrollHeight > div.clientHeight + 10 &&
-                    window.getComputedStyle(div).overflowY !== 'hidden') {
-                    div.scrollBy(0, 600);
-                }
-            });
-        """)
-        page.wait_for_timeout(300)
+        () => {
+          for (const s of document.querySelectorAll('select')) {
+            const opt = Array.from(s.options).find(o => o.value === '20' || o.text.trim() === '20');
+            if (opt) { s.value = opt.value; s.dispatchEvent(new Event('change', {bubbles:true})); return; }
+          }
+        }""")
+        page.wait_for_timeout(800)
+    except Exception:
+        pass
 
-        mevcut_satir_sayisi = len(tum_satirlar)
-        if mevcut_satir_sayisi == son_satir_sayisi:
-            durma_sayaci += 1
-            if durma_sayaci >= 8:
+
+def tum_satirlari_topla(page):
+    """Tahmin tablosundaki satırları sayfalar arasında dolaşarak toplar."""
+    kayitlar, goruldu = [], set()
+    for _ in range(15):  # en fazla 15 sayfa
+        tablolar = page.evaluate(TABLO_JS)
+        yeni = 0
+        for t in tablolar:
+            basliklar = t["basliklar"]
+            if not any("kurum" in b.lower() for b in basliklar):
+                continue
+            for hucreler in t["satirlar"]:
+                kayit = satiri_coz(basliklar, hucreler)
+                if not kayit:
+                    continue
+                anahtar = (kayit["kurum"], kayit["tarih"], kayit["hedef_fiyat"], kayit["tavsiye"])
+                if anahtar not in goruldu:
+                    goruldu.add(anahtar)
+                    kayitlar.append(kayit)
+                    yeni += 1
+        # Sonraki sayfa butonu
+        ileri = None
+        for etiket in ("Sonraki", "İleri", "Next", "›", ">"):
+            adaylar = page.get_by_role("button", name=etiket)
+            if adaylar.count():
+                ileri = adaylar.first
                 break
-        else:
-            durma_sayaci = 0
-            son_satir_sayisi = mevcut_satir_sayisi
+        if not ileri or yeni == 0:
+            break
+        try:
+            if ileri.is_disabled():
+                break
+            ileri.click(timeout=2000)
+            page.wait_for_timeout(700)
+        except Exception:
+            break
+    return kayitlar
 
-        if adim % 20 == 0:
-            print(f"  Adım {adim}: {mevcut_satir_sayisi} satır toplandı...")
 
-    print(f"Tarama bitti. {len(tum_satirlar)} adet benzersiz satır toplandı.")
+def hisse_cek(page, ticker, debug_kayit):
+    page.goto(URL.format(t=ticker), wait_until="domcontentloaded", timeout=45000)
+    try:
+        page.wait_for_selector("table tbody tr", timeout=12000)
+    except Exception:
+        if debug_kayit:
+            os.makedirs("analist_debug", exist_ok=True)
+            with open(f"analist_debug/{ticker}.html", "w", encoding="utf-8") as f:
+                f.write(page.content())
+        return None  # tablo yok: veri yok ya da sayfa yapısı farklı
+    sayfa_boyutunu_buyut(page)
+    kayitlar = tum_satirlari_topla(page)
+    if debug_kayit:
+        os.makedirs("analist_debug", exist_ok=True)
+        with open(f"analist_debug/{ticker}.html", "w", encoding="utf-8") as f:
+            f.write(page.content())
+    return kayitlar
 
-    if not tum_satirlar:
-        print("HATA: Tablo verisi bulunamadı.")
-        return pd.DataFrame()
 
-    veri_listesi = list(tum_satirlar.values())
-    max_cols = max(len(r) for r in veri_listesi)
-    for r in veri_listesi:
-        while len(r) < max_cols:
-            r.append("-")
-
-    if not headers or len(headers) < max_cols:
-        headers = [f"Sütun {i+1}" for i in range(max_cols)]
+# ═══════════ HİSSE LİSTESİ ═══════════
+def hisse_listesi():
+    if HISSELER_ENV.strip():
+        liste = [h.strip().upper() for h in HISSELER_ENV.split(",") if h.strip()]
     else:
-        headers = headers[:max_cols]
+        liste = []
+        try:
+            with open(FON_JSON, encoding="utf-8") as f:
+                fonlar = json.load(f).get("fonlar", {})
+            gorulen = set()
+            for kayitlar in fonlar.values():
+                for k in kayitlar:
+                    t = str(k.get("Şirket", "")).strip().upper()
+                    if TICKER_RE.match(t):
+                        gorulen.add(t)
+            liste = sorted(gorulen)
+        except Exception as e:
+            print(f"UYARI: {FON_JSON} okunamadı ({e}). ANALIST_HISSELER ile liste verin.")
+    return liste[:LIMIT] if LIMIT else liste
 
-    df = pd.DataFrame(veri_listesi, columns=headers)
 
-    # "Son Fiyat" sütunundaki gecikmeli fiyat göstergesi ikonunu temizle
-    son_fiyat_cols = [c for c in df.columns if "son fiyat" in c.lower()]
-    for col in son_fiyat_cols:
-        # Baştaki rakam olmayan her şeyi temizle (G, ikon, boşluk vs.)
-        df[col] = df[col].astype(str).str.replace(r'^[^\d]*', '', regex=True).str.strip()
-        df[col] = df[col].replace({'': None, '-': None, 'None': None, 'nan': None})
-
-    return df
-
-
+# ═══════════ ANA AKIŞ ═══════════
 def main():
-    # Sabit dosya adı — her çalışmada üzerine yazar, Git'e commit edilebilir
-    dosya_adi_json = "analist_tavsiyeleri.json"
+    hisseler = hisse_listesi()
+    if not hisseler:
+        print("Taranacak hisse yok.")
+        raise SystemExit(1)
+    print(f"{len(hisseler)} hisse taranacak.")
 
+    sonuc, bos, hatali = {}, [], []
     with sync_playwright() as p:
-        print("\nChromium başlatılıyor...")
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-dev-shm-usage",
-            ]
-        )
-        context = browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            locale="tr-TR",
-        )
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        context = browser.new_context(viewport={"width": 1280, "height": 900}, locale="tr-TR")
         page = context.new_page()
 
-        try:
-            df = veriyi_cek(page)
-        except Exception as e:
-            print(f"HATA: {e}")
-            import traceback
-            traceback.print_exc()
-            df = pd.DataFrame()
-        finally:
-            context.close()
-            browser.close()
+        for i, t in enumerate(hisseler, 1):
+            try:
+                kayitlar = hisse_cek(page, t, DEBUG and i <= 3)
+                if kayitlar:
+                    sonuc[t] = {"ozet": ozet_hesapla(kayitlar), "kayitlar": kayitlar}
+                    print(f"[{i}/{len(hisseler)}] {t}: {len(kayitlar)} kayıt")
+                else:
+                    bos.append(t)
+                    print(f"[{i}/{len(hisseler)}] {t}: veri yok")
+            except Exception as e:
+                hatali.append(t)
+                print(f"[{i}/{len(hisseler)}] {t}: HATA {e}")
+            time.sleep(BEKLEME)
 
-    if not df.empty:
-        print(f"\nVeri JSON dosyasına yazılıyor: {dosya_adi_json}")
-        temiz_df = df.astype(object).where(pd.notnull(df), None)
-        with open(dosya_adi_json, 'w', encoding='utf-8') as f:
-            json.dump(temiz_df.to_dict(orient='records'), f, ensure_ascii=False, indent=2)
-        print(f"TAMAMLANDI: {len(df)} satır '{dosya_adi_json}' dosyasına kaydedildi.")
-    else:
-        print("\nKaydedilecek veri bulunamadı.")
+        context.close()
+        browser.close()
+
+    if not sonuc:
+        print("\nHiçbir hissede veri çekilemedi (ANALIST_DEBUG=1 ile sayfa HTML'ini inceleyin).")
         raise SystemExit(1)
+
+    cikti = {
+        "guncelleme_zamani": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "kaynak": "ekofin.net",
+        "hisseler": sonuc,
+    }
+    with open(CIKTI, "w", encoding="utf-8") as f:
+        json.dump(cikti, f, ensure_ascii=False, indent=2)
+    print(f"\nTAMAMLANDI: {len(sonuc)} hisse '{CIKTI}' dosyasına yazıldı. Veri yok: {len(bos)}, hata: {len(hatali)}")
 
 
 if __name__ == "__main__":
