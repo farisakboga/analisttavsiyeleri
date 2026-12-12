@@ -2,15 +2,39 @@ name: Analist Tavsiyeleri Scraper
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    # Hafta içi 06:00 ve 15:00 UTC (Türkiye saatiyle 09:00 ve 18:00)
+    - cron: "0 6,15 * * 1-5"
   workflow_dispatch:
+    inputs:
+      hisseler:
+        description: "Test için hisse kodları (virgülle, boşsa fon hisselerinin tamamı). Örn: TTRAK,THYAO,ASELS"
+        type: string
+        default: ""
+      limit:
+        description: "İlk N hisseyi tara (0 = hepsi)"
+        type: string
+        default: "0"
+      debug:
+        description: "Debug: ilk 3 hissenin sayfa HTML'ini artifact olarak kaydet"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+# Uzun süren taramalar üst üste binmesin
+concurrency:
+  group: analist-tavsiyeleri
+  cancel-in-progress: false
+
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      ANALIST_HISSELER: ${{ inputs.hisseler || '' }}
+      ANALIST_LIMIT: ${{ inputs.limit || '0' }}
+      ANALIST_DEBUG: ${{ inputs.debug && '1' || '0' }}
 
     steps:
       - name: Repoyu çek
@@ -23,20 +47,19 @@ jobs:
 
       - name: Bağımlılıkları yükle
         run: |
-          pip install playwright pandas openpyxl
+          pip install playwright
           playwright install chromium
           playwright install-deps chromium
 
       - name: Scripti çalıştır
-        run: python AnalistTavsiyeleri.py
+        run: python analist_scraper.py
 
-      # Script hata verse bile HTML artifact'ı yükle (debug için)
-      - name: Debug HTML yükle (hata varsa)
-        if: failure()
+      - name: Debug HTML yükle
+        if: ${{ always() && inputs.debug }}
         uses: actions/upload-artifact@v4
         with:
-          name: debug-html
-          path: debug_sayfa.html
+          name: analist-debug
+          path: analist_debug/
           if-no-files-found: ignore
 
       - name: JSON'u Git'e commit et
@@ -45,4 +68,5 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add analist_tavsiyeleri.json
           git diff --cached --quiet || git commit -m "chore: analist tavsiyeleri güncellendi [skip ci]"
+          git pull --rebase
           git push
