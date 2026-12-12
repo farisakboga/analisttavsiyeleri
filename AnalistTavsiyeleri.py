@@ -137,12 +137,14 @@ def tr_tarih(iso):
     return f"{int(d)} {AY_ADLARI[int(m) - 1]} {y}"
 
 
-def uygulama_kayitlari(ticker, kayitlar):
+def uygulama_kayitlari(ticker, kayitlar, sayfa_fiyati=None):
     """Bir hissenin Ekofin kayıtlarını uygulamanın beklediği alanlara çevirir.
-    Son Fiyat: en yeni kaydın 'Tarihsel Fiyat'ı (Ekofin canlı fiyatı vermiyor).
+    Son Fiyat: sayfadan okunan güncel fiyat; okunamazsa en yeni kaydın 'Tarihsel Fiyat'ı.
     Potansiyel Getiri: hedef fiyatın bu fiyata göre farkı (Fintables'taki gibi güncel fiyata göre)."""
-    tarihli = [k for k in kayitlar if k["tarih"] and k["tarihsel_fiyat"]]
-    son_fiyat = max(tarihli, key=lambda k: k["tarih"])["tarihsel_fiyat"] if tarihli else None
+    son_fiyat = sayfa_fiyati
+    if not son_fiyat:
+        tarihli = [k for k in kayitlar if k["tarih"] and k["tarihsel_fiyat"]]
+        son_fiyat = max(tarihli, key=lambda k: k["tarih"])["tarihsel_fiyat"] if tarihli else None
 
     sonuc = []
     for k in kayitlar:
@@ -195,6 +197,19 @@ def sayfa_boyutunu_buyut(page):
         pass
 
 
+SON_FIYAT_RE = re.compile(r"Son\s+(?:görülen\s+)?[Ff]iyat\D{0,25}?(\d{1,3}(?:\.\d{3})*,\d{1,4})")
+
+
+def sayfa_son_fiyat(page):
+    """Sayfa metninden 'Son görülen fiyat 300,75 TL' benzeri ifadeyi okur; bulunamazsa None."""
+    try:
+        metin = page.inner_text("body")
+    except Exception:
+        return None
+    m = SON_FIYAT_RE.search(metin)
+    return sayi(m.group(1)) if m else None
+
+
 def tum_satirlari_topla(page):
     kayitlar, goruldu = [], set()
     for _ in range(15):  # en fazla 15 sayfa
@@ -244,12 +259,13 @@ def hisse_cek(page, ticker, debug_kayit):
     except Exception:
         if debug_kayit:
             debug_kaydet(page, ticker)
-        return None  # tablo yok: veri yok ya da sayfa yapısı farklı
+        return None, None  # tablo yok: veri yok ya da sayfa yapısı farklı
     sayfa_boyutunu_buyut(page)
     kayitlar = tum_satirlari_topla(page)
+    fiyat = sayfa_son_fiyat(page)
     if debug_kayit:
         debug_kaydet(page, ticker)
-    return kayitlar
+    return kayitlar, fiyat
 
 
 # ═══════════ HİSSE LİSTESİ ═══════════
@@ -297,10 +313,11 @@ def main():
 
         for i, t in enumerate(hisseler, 1):
             try:
-                kayitlar = hisse_cek(page, t, DEBUG and i <= 3)
+                kayitlar, fiyat = hisse_cek(page, t, DEBUG and i <= 3)
                 if kayitlar:
-                    tum_kayitlar.extend(uygulama_kayitlari(t, kayitlar))
-                    print(f"[{i}/{len(hisseler)}] {t}: {len(kayitlar)} kayıt")
+                    tum_kayitlar.extend(uygulama_kayitlari(t, kayitlar, fiyat))
+                    print(f"[{i}/{len(hisseler)}] {t}: {len(kayitlar)} kayıt, "
+                          f"son fiyat: {fiyat if fiyat else 'sayfadan okunamadı (tarihsel fiyat kullanıldı)'}")
                 else:
                     bos.append(t)
                     print(f"[{i}/{len(hisseler)}] {t}: veri yok")
