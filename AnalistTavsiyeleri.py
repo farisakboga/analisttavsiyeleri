@@ -2,28 +2,31 @@ import os
 import re
 import json
 import time
-import statistics
-from datetime import datetime, timedelta
+import urllib.request
+from datetime import datetime
 
 from playwright.sync_api import sync_playwright
 
 URL = "https://ekofin.net/sirket/detay/{t}/firma-tahminleri"
-CIKTI = "analist_hedefler.json"
+# Uygulamanın (index.html) okuduğu dosya: düz kayıt listesi
+CIKTI = "analist_tavsiyeleri.json"
+# Hisse listesi için FonRadar verisi (yerel dosya yoksa buradan indirilir)
 FON_JSON = "fonlar_portfoy_gecmisi.json"
+FON_JSON_URL = "https://raw.githubusercontent.com/farisakboga/FonIcerikKaziyici/main/fonlar_portfoy_gecmisi.json"
 
-# Ortam değişkenleri
-HISSELER_ENV = os.getenv("ANALIST_HISSELER", "")      # örn. "THYAO,ASELS,TTRAK" (boşsa fon JSON'undan alınır)
+HISSELER_ENV = os.getenv("ANALIST_HISSELER", "")      # örn. "THYAO,ASELS,TTRAK"
 LIMIT = int(os.getenv("ANALIST_LIMIT", "0"))           # test için ilk N hisse (0 = hepsi)
 BEKLEME = float(os.getenv("ANALIST_BEKLEME", "1.5"))   # hisseler arası saniye
 DEBUG = os.getenv("ANALIST_DEBUG", "0") == "1"
-ONEMLI_GUN = 90                                        # özet için son N gün
 
 AYLAR = {"ocak": 1, "şubat": 2, "mart": 3, "nisan": 4, "mayıs": 5, "haziran": 6,
          "temmuz": 7, "ağustos": 8, "eylül": 9, "ekim": 10, "kasım": 11, "aralık": 12}
+AY_ADLARI = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+             "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"]
 TICKER_RE = re.compile(r"^[A-Z0-9]{3,6}$")
 
 
-# ═══════════ AYRIŞTIRMA YARDIMCILARI ═══════════
+# ═══════════ AYRIŞTIRMA ═══════════
 def sayi(metin):
     """'1.234,50 TL' / '%67,49' / '-%7,02' -> float"""
     if metin is None:
@@ -57,17 +60,6 @@ def tarih_iso(metin):
     return None
 
 
-def tavsiye_sinifi(metin):
-    t = (metin or "").lower()
-    if re.search(r"tut|nötr|notr|paralel|değerlendirme|bekle|piyasa", t):
-        return "TUT"
-    if re.search(r"sat|altı|alti|azalt", t):
-        return "SAT"
-    if re.search(r"al|üst|ust|artır|artir", t):
-        return "AL"
-    return "DIGER"
-
-
 def basliktan_anahtar(baslik):
     b = baslik.lower()
     if "kurum" in b:
@@ -98,37 +90,80 @@ def satiri_coz(basliklar, hucreler):
         "tarih": tarih_iso(ham.get("tarih", "")),
         "hedef_fiyat": sayi(ham.get("hedef_fiyat")),
         "tarihsel_fiyat": sayi(ham.get("tarihsel_fiyat")),
-        "getiri_pot": sayi(ham.get("getiri_pot")),
-        "tavsiye": ham.get("tavsiye"),
-        "sinif": tavsiye_sinifi(ham.get("tavsiye")),
+        "tavsiye": ham.get("tavsiye") or "",
     }
 
 
-def ozet_hesapla(kayitlar):
-    """Son ONEMLI_GUN içindeki, kurum başına en güncel tahminden özet üretir."""
-    sinir = (datetime.now() - timedelta(days=ONEMLI_GUN)).strftime("%Y-%m-%d")
-    son = {}
+# ═══════════ UYGULAMA BİÇİMİNE DÖNÜŞTÜRME ═══════════
+def oneri_adi(metin):
+    """Ekofin tavsiye metnini uygulamanın tanıdığı etiketlere çevirir."""
+    t = (metin or "").lower()
+    if not t.strip():
+        return ""
+    if "paralel" in t:
+        return "Endekse Paralel"
+    if re.search(r"üst|ust", t):
+        return "Endeks Üstü"
+    if re.search(r"altı|alti", t):
+        return "Endeks Altı"
+    if re.search(r"tut|nötr|notr|değerlendirme|bekle|piyasa", t):
+        return "Tut"
+    if re.search(r"sat|azalt", t):
+        return "Sat"
+    if re.search(r"al|artır|artir", t):
+        return "Al"
+    return ""
+
+
+def tr_sayi(v, ondalik=2):
+    """1234.5 -> '1.234,50'"""
+    if v is None:
+        return ""
+    s = f"{abs(v):,.{ondalik}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return ("-" if v < 0 else "") + s
+
+
+def tr_yuzde(v):
+    """67.49 -> '%67,49', -7.02 -> '-%7,02'"""
+    if v is None:
+        return ""
+    return ("-" if v < 0 else "") + "%" + tr_sayi(abs(v))
+
+
+def tr_tarih(iso):
+    if not iso:
+        return ""
+    y, m, d = iso.split("-")
+    return f"{int(d)} {AY_ADLARI[int(m) - 1]} {y}"
+
+
+def uygulama_kayitlari(ticker, kayitlar):
+    """Bir hissenin Ekofin kayıtlarını uygulamanın beklediği alanlara çevirir.
+    Son Fiyat: en yeni kaydın 'Tarihsel Fiyat'ı (Ekofin canlı fiyatı vermiyor).
+    Potansiyel Getiri: hedef fiyatın bu fiyata göre farkı (Fintables'taki gibi güncel fiyata göre)."""
+    tarihli = [k for k in kayitlar if k["tarih"] and k["tarihsel_fiyat"]]
+    son_fiyat = max(tarihli, key=lambda k: k["tarih"])["tarihsel_fiyat"] if tarihli else None
+
+    sonuc = []
     for k in kayitlar:
-        if not k["tarih"] or k["tarih"] < sinir or k["hedef_fiyat"] is None:
-            continue
-        if k["kurum"] not in son or k["tarih"] > son[k["kurum"]]["tarih"]:
-            son[k["kurum"]] = k
-    secili = list(son.values())
-    if not secili:
-        return {"kurum_sayisi": 0}
-    hedefler = [k["hedef_fiyat"] for k in secili]
-    sayac = {"AL": 0, "TUT": 0, "SAT": 0, "DIGER": 0}
-    for k in secili:
-        sayac[k["sinif"]] += 1
-    return {
-        "kurum_sayisi": len(secili),
-        "ort_hedef": round(statistics.mean(hedefler), 2),
-        "medyan_hedef": round(statistics.median(hedefler), 2),
-        "min_hedef": min(hedefler),
-        "max_hedef": max(hedefler),
-        "al": sayac["AL"], "tut": sayac["TUT"], "sat": sayac["SAT"], "diger": sayac["DIGER"],
-        "son_tarih": max(k["tarih"] for k in secili),
-    }
+        hedef = k["hedef_fiyat"]
+        getiri = None
+        if hedef is not None and son_fiyat:
+            getiri = (hedef - son_fiyat) / son_fiyat * 100
+        sonuc.append({
+            "#": None,  # sonra numaralandırılır
+            "Şirket Kodu": ticker,
+            "Kurum": k["kurum"],
+            "Öneri": oneri_adi(k["tavsiye"]),
+            "Güncellenme Tarihi": tr_tarih(k["tarih"]),
+            "Hedef Fiyat": tr_sayi(hedef),
+            "Son Fiyat": tr_sayi(son_fiyat),
+            "Potansiyel Getiri": tr_yuzde(getiri),
+            "Model Portföy": "",
+            "Ek": "",
+            "_tarih": k["tarih"] or "",
+        })
+    return sonuc
 
 
 # ═══════════ SAYFA OKUMA ═══════════
@@ -161,7 +196,6 @@ def sayfa_boyutunu_buyut(page):
 
 
 def tum_satirlari_topla(page):
-    """Tahmin tablosundaki satırları sayfalar arasında dolaşarak toplar."""
     kayitlar, goruldu = [], set()
     for _ in range(15):  # en fazla 15 sayfa
         tablolar = page.evaluate(TABLO_JS)
@@ -179,7 +213,6 @@ def tum_satirlari_topla(page):
                     goruldu.add(anahtar)
                     kayitlar.append(kayit)
                     yeni += 1
-        # Sonraki sayfa butonu
         ileri = None
         for etiket in ("Sonraki", "İleri", "Next", "›", ">"):
             adaylar = page.get_by_role("button", name=etiket)
@@ -198,34 +231,44 @@ def tum_satirlari_topla(page):
     return kayitlar
 
 
+def debug_kaydet(page, ticker):
+    os.makedirs("analist_debug", exist_ok=True)
+    with open(f"analist_debug/{ticker}.html", "w", encoding="utf-8") as f:
+        f.write(page.content())
+
+
 def hisse_cek(page, ticker, debug_kayit):
     page.goto(URL.format(t=ticker), wait_until="domcontentloaded", timeout=45000)
     try:
         page.wait_for_selector("table tbody tr", timeout=12000)
     except Exception:
         if debug_kayit:
-            os.makedirs("analist_debug", exist_ok=True)
-            with open(f"analist_debug/{ticker}.html", "w", encoding="utf-8") as f:
-                f.write(page.content())
+            debug_kaydet(page, ticker)
         return None  # tablo yok: veri yok ya da sayfa yapısı farklı
     sayfa_boyutunu_buyut(page)
     kayitlar = tum_satirlari_topla(page)
     if debug_kayit:
-        os.makedirs("analist_debug", exist_ok=True)
-        with open(f"analist_debug/{ticker}.html", "w", encoding="utf-8") as f:
-            f.write(page.content())
+        debug_kaydet(page, ticker)
     return kayitlar
 
 
 # ═══════════ HİSSE LİSTESİ ═══════════
+def _fon_json_oku():
+    if os.path.exists(FON_JSON):
+        with open(FON_JSON, encoding="utf-8") as f:
+            return json.load(f)
+    print(f"{FON_JSON} yerelde yok, indiriliyor: {FON_JSON_URL}")
+    with urllib.request.urlopen(FON_JSON_URL, timeout=60) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
 def hisse_listesi():
     if HISSELER_ENV.strip():
         liste = [h.strip().upper() for h in HISSELER_ENV.split(",") if h.strip()]
     else:
         liste = []
         try:
-            with open(FON_JSON, encoding="utf-8") as f:
-                fonlar = json.load(f).get("fonlar", {})
+            fonlar = _fon_json_oku().get("fonlar", {})
             gorulen = set()
             for kayitlar in fonlar.values():
                 for k in kayitlar:
@@ -234,7 +277,7 @@ def hisse_listesi():
                         gorulen.add(t)
             liste = sorted(gorulen)
         except Exception as e:
-            print(f"UYARI: {FON_JSON} okunamadı ({e}). ANALIST_HISSELER ile liste verin.")
+            print(f"UYARI: Hisse listesi alınamadı ({e}). ANALIST_HISSELER ile liste verin.")
     return liste[:LIMIT] if LIMIT else liste
 
 
@@ -246,7 +289,7 @@ def main():
         raise SystemExit(1)
     print(f"{len(hisseler)} hisse taranacak.")
 
-    sonuc, bos, hatali = {}, [], []
+    tum_kayitlar, bos, hatali = [], [], []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
         context = browser.new_context(viewport={"width": 1280, "height": 900}, locale="tr-TR")
@@ -256,7 +299,7 @@ def main():
             try:
                 kayitlar = hisse_cek(page, t, DEBUG and i <= 3)
                 if kayitlar:
-                    sonuc[t] = {"ozet": ozet_hesapla(kayitlar), "kayitlar": kayitlar}
+                    tum_kayitlar.extend(uygulama_kayitlari(t, kayitlar))
                     print(f"[{i}/{len(hisseler)}] {t}: {len(kayitlar)} kayıt")
                 else:
                     bos.append(t)
@@ -269,18 +312,20 @@ def main():
         context.close()
         browser.close()
 
-    if not sonuc:
+    if not tum_kayitlar:
         print("\nHiçbir hissede veri çekilemedi (ANALIST_DEBUG=1 ile sayfa HTML'ini inceleyin).")
         raise SystemExit(1)
 
-    cikti = {
-        "guncelleme_zamani": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "kaynak": "ekofin.net",
-        "hisseler": sonuc,
-    }
+    # En yeni tarih üstte; '#' sıra numarası
+    tum_kayitlar.sort(key=lambda r: (r["_tarih"], r["Şirket Kodu"]), reverse=True)
+    for n, r in enumerate(tum_kayitlar, 1):
+        r["#"] = str(n)
+        del r["_tarih"]
+
     with open(CIKTI, "w", encoding="utf-8") as f:
-        json.dump(cikti, f, ensure_ascii=False, indent=2)
-    print(f"\nTAMAMLANDI: {len(sonuc)} hisse '{CIKTI}' dosyasına yazıldı. Veri yok: {len(bos)}, hata: {len(hatali)}")
+        json.dump(tum_kayitlar, f, ensure_ascii=False, indent=2)
+    print(f"\nTAMAMLANDI: {len(tum_kayitlar)} kayıt, {len(hisseler) - len(bos) - len(hatali)} hisse "
+          f"'{CIKTI}' dosyasına yazıldı. Veri yok: {len(bos)}, hata: {len(hatali)}")
 
 
 if __name__ == "__main__":
