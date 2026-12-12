@@ -52,7 +52,7 @@ jobs:
           playwright install-deps chromium
 
       - name: Scripti çalıştır
-        run: python analist_scraper.py
+        run: python AnalistTavsiyeleri.py
 
       - name: Debug HTML yükle
         if: ${{ always() && inputs.debug }}
