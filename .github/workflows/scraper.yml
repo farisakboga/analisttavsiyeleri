@@ -5,7 +5,7 @@ on:
     # Hafta içi 06:00 ve 15:00 UTC (Türkiye saatiyle 09:00 ve 18:00)
     - cron: "0 6,15 * * 1-5"
   workflow_dispatch:
-    inputs:
+  inputs:
       hisseler:
         description: "Test için hisse kodları (virgülle, boşsa fon hisselerinin tamamı). Örn: TTRAK,THYAO,ASELS"
         type: string
